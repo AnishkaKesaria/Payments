@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>PaymentPersistenceService.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">payment-orchestration</a> &gt; <a href="index.source.html" class="el_package">com.payments.orchestration.service</a> &gt; <span class="el_source">PaymentPersistenceService.java</span></div><h1>PaymentPersistenceService.java</h1><pre class="source lang-java linenums">package com.payments.orchestration.service;
+
+import com.payments.orchestration.dto.CreatePaymentRequest;
+import com.payments.orchestration.entity.Payment;
+import com.payments.orchestration.entity.PaymentStatus;
+import com.payments.orchestration.repository.PaymentRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.Optional;
+
+/**
+ * Persistence service for payment entities — handles CRUD and status transitions.
+ */
+@Service
+@RequiredArgsConstructor
+public class PaymentPersistenceService {
+
+    private final PaymentRepository paymentRepository;
+
+    @Transactional
+    public Payment createPayment(CreatePaymentRequest request, String paymentId) {
+<span class="fc" id="L24">        Payment payment = Payment.builder()</span>
+<span class="fc" id="L25">                .paymentId(paymentId)</span>
+<span class="fc" id="L26">                .idempotencyKey(request.getIdempotencyKey())</span>
+<span class="fc" id="L27">                .amount(request.getAmount())</span>
+<span class="fc" id="L28">                .currency(request.getCurrency())</span>
+<span class="fc" id="L29">                .paymentMethod(request.getPaymentMethod())</span>
+<span class="fc" id="L30">                .status(PaymentStatus.INITIATED)</span>
+<span class="fc" id="L31">                .build();</span>
+<span class="fc" id="L32">        return paymentRepository.save(payment);</span>
+    }
+
+    @Transactional
+    public Payment updateStatus(Payment payment, PaymentStatus status) {
+<span class="fc" id="L37">        payment.setStatus(status);</span>
+<span class="fc" id="L38">        return paymentRepository.save(payment);</span>
+    }
+
+    @Transactional
+    public Payment markSuccess(Payment payment, String gatewayUsed) {
+<span class="fc" id="L43">        payment.setStatus(PaymentStatus.SUCCESS);</span>
+<span class="fc" id="L44">        payment.setGatewayUsed(gatewayUsed);</span>
+<span class="fc" id="L45">        return paymentRepository.save(payment);</span>
+    }
+
+    @Transactional
+    public Payment markFailed(Payment payment) {
+<span class="nc" id="L50">        payment.setStatus(PaymentStatus.FAILED);</span>
+<span class="nc" id="L51">        return paymentRepository.save(payment);</span>
+    }
+
+    @Transactional
+    public Payment markFailed(Payment payment, String gatewayUsed) {
+<span class="fc" id="L56">        payment.setStatus(PaymentStatus.FAILED);</span>
+<span class="fc" id="L57">        payment.setGatewayUsed(gatewayUsed);</span>
+<span class="fc" id="L58">        return paymentRepository.save(payment);</span>
+    }
+
+    public Optional&lt;Payment&gt; findByPaymentId(String paymentId) {
+<span class="fc" id="L62">        return paymentRepository.findByPaymentId(paymentId);</span>
+    }
+
+    public Optional&lt;Payment&gt; findByIdempotencyKey(String idempotencyKey) {
+<span class="fc" id="L66">        return paymentRepository.findByIdempotencyKey(idempotencyKey);</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.12.202403310830</span></div></body></html>

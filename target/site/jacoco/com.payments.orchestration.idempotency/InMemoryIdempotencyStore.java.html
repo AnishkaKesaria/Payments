@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>InMemoryIdempotencyStore.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">payment-orchestration</a> &gt; <a href="index.source.html" class="el_package">com.payments.orchestration.idempotency</a> &gt; <span class="el_source">InMemoryIdempotencyStore.java</span></div><h1>InMemoryIdempotencyStore.java</h1><pre class="source lang-java linenums">package com.payments.orchestration.idempotency;
+
+import com.payments.orchestration.config.IdempotencyProperties;
+import com.payments.orchestration.dto.CreatePaymentResponse;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * In-memory idempotency store for local development.
+ * Uses {@link ConcurrentHashMap#putIfAbsent} for atomic lock acquisition.
+ */
+<span class="fc" id="L17">@Slf4j</span>
+@Component
+@ConditionalOnProperty(name = &quot;payment.idempotency.store&quot;, havingValue = &quot;memory&quot;, matchIfMissing = true)
+public class InMemoryIdempotencyStore implements IdempotencyStore {
+
+<span class="fc" id="L22">    private static final Object LOCK_PLACEHOLDER = new Object();</span>
+
+<span class="fc" id="L24">    private final Map&lt;String, CreatePaymentResponse&gt; responses = new ConcurrentHashMap&lt;&gt;();</span>
+<span class="fc" id="L25">    private final Map&lt;String, Object&gt; processingLocks = new ConcurrentHashMap&lt;&gt;();</span>
+
+    private final IdempotencyProperties idempotencyProperties;
+
+<span class="fc" id="L29">    public InMemoryIdempotencyStore(IdempotencyProperties idempotencyProperties) {</span>
+<span class="fc" id="L30">        this.idempotencyProperties = idempotencyProperties;</span>
+<span class="fc" id="L31">    }</span>
+
+    @Override
+    public Optional&lt;CreatePaymentResponse&gt; get(String idempotencyKey) {
+<span class="fc" id="L35">        CreatePaymentResponse response = responses.get(idempotencyKey);</span>
+<span class="fc bfc" id="L36" title="All 2 branches covered.">        if (response != null) {</span>
+<span class="fc" id="L37">            log.info(&quot;In-memory idempotency hit: key={} paymentId={}&quot;,</span>
+<span class="fc" id="L38">                    idempotencyKey, response.getPaymentId());</span>
+        }
+<span class="fc" id="L40">        return Optional.ofNullable(response);</span>
+    }
+
+    @Override
+    public boolean tryAcquireProcessingLock(String idempotencyKey) {
+<span class="fc bfc" id="L45" title="All 2 branches covered.">        if (responses.containsKey(idempotencyKey)) {</span>
+<span class="fc" id="L46">            return false;</span>
+        }
+<span class="fc" id="L48">        Object existing = processingLocks.putIfAbsent(idempotencyKey, LOCK_PLACEHOLDER);</span>
+<span class="fc bfc" id="L49" title="All 2 branches covered.">        if (existing == null) {</span>
+<span class="fc" id="L50">            log.info(&quot;In-memory processing lock acquired: key={}&quot;, idempotencyKey);</span>
+<span class="fc" id="L51">            return true;</span>
+        }
+<span class="fc" id="L53">        log.debug(&quot;In-memory processing lock held by another request: key={}&quot;, idempotencyKey);</span>
+<span class="fc" id="L54">        return false;</span>
+    }
+
+    @Override
+    public void put(String idempotencyKey, CreatePaymentResponse response) {
+<span class="fc" id="L59">        responses.put(idempotencyKey, response);</span>
+<span class="fc" id="L60">        processingLocks.remove(idempotencyKey);</span>
+<span class="fc" id="L61">        log.info(&quot;In-memory idempotency stored: key={} paymentId={} status={}&quot;,</span>
+<span class="fc" id="L62">                idempotencyKey, response.getPaymentId(), response.getStatus());</span>
+<span class="fc" id="L63">    }</span>
+
+    @Override
+    public void releaseProcessingLock(String idempotencyKey) {
+<span class="fc" id="L67">        processingLocks.remove(idempotencyKey);</span>
+<span class="fc" id="L68">        log.info(&quot;In-memory processing lock released: key={}&quot;, idempotencyKey);</span>
+<span class="fc" id="L69">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.12.202403310830</span></div></body></html>

@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>FailoverService.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">payment-orchestration</a> &gt; <a href="index.source.html" class="el_package">com.payments.orchestration.service</a> &gt; <span class="el_source">FailoverService.java</span></div><h1>FailoverService.java</h1><pre class="source lang-java linenums">package com.payments.orchestration.service;
+
+import com.payments.orchestration.dto.FailoverExecutionResult;
+import com.payments.orchestration.dto.GatewayExecutionResult;
+import com.payments.orchestration.dto.GatewayPaymentRequest;
+import com.payments.orchestration.entity.FailoverAttempt;
+import com.payments.orchestration.exception.GatewayBusinessException;
+import com.payments.orchestration.exception.PaymentProcessingException;
+import com.payments.orchestration.exception.TemporaryGatewayException;
+import com.payments.orchestration.gateway.PaymentGateway;
+import com.payments.orchestration.gateway.PaymentGatewayFactory;
+import com.payments.orchestration.repository.FailoverAttemptRepository;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * Orchestrates gateway execution with automatic failover when primary gateway retries are exhausted.
+ * &lt;p&gt;
+ * Flow: primary gateway (with retry) → on technical failure exhaustion → failover gateway (with retry).
+ * Business failures on either gateway do not trigger failover.
+ */
+<span class="fc" id="L24">@Slf4j</span>
+@Service
+@RequiredArgsConstructor
+public class FailoverService {
+
+    private final PaymentGatewayFactory gatewayFactory;
+    private final GatewayExecutionService gatewayExecutionService;
+    private final FailoverAttemptRepository failoverAttemptRepository;
+
+    /**
+     * Executes payment on the primary gateway, failing over to the configured alternate
+     * when all retry attempts on the primary are exhausted due to technical failures.
+     */
+    public FailoverExecutionResult executeWithFailover(String primaryGatewayName,
+                                                       GatewayPaymentRequest request) {
+        try {
+<span class="fc" id="L40">            PaymentGateway primaryGateway = gatewayFactory.getGateway(primaryGatewayName);</span>
+<span class="fc" id="L41">            GatewayExecutionResult result = gatewayExecutionService.execute(primaryGateway, request);</span>
+
+<span class="fc" id="L43">            log.info(&quot;Payment processed on primary gateway: paymentId={} gateway={} attempts={}&quot;,</span>
+<span class="fc" id="L44">                    request.getPaymentId(), primaryGatewayName, result.getAttemptsUsed());</span>
+
+<span class="fc" id="L46">            return FailoverExecutionResult.builder()</span>
+<span class="fc" id="L47">                    .response(result.getResponse())</span>
+<span class="fc" id="L48">                    .primaryGateway(primaryGatewayName)</span>
+<span class="fc" id="L49">                    .processingGateway(primaryGatewayName)</span>
+<span class="fc" id="L50">                    .failedOver(false)</span>
+<span class="fc" id="L51">                    .build();</span>
+
+<span class="fc" id="L53">        } catch (TemporaryGatewayException ex) {</span>
+<span class="fc" id="L54">            log.warn(&quot;Primary gateway retries exhausted — initiating failover: paymentId={} primary={} reason={}&quot;,</span>
+<span class="fc" id="L55">                    request.getPaymentId(), primaryGatewayName, ex.getMessage());</span>
+<span class="fc" id="L56">            return attemptFailover(primaryGatewayName, request, ex.getMessage());</span>
+
+<span class="fc" id="L58">        } catch (GatewayBusinessException ex) {</span>
+<span class="fc" id="L59">            log.error(&quot;Business failure on primary — no failover: paymentId={} gateway={} reason={}&quot;,</span>
+<span class="fc" id="L60">                    request.getPaymentId(), primaryGatewayName, ex.getMessage());</span>
+<span class="fc" id="L61">            throw ex;</span>
+        }
+    }
+
+    @Transactional
+    protected FailoverExecutionResult attemptFailover(String primaryGatewayName,
+                                                      GatewayPaymentRequest request,
+                                                      String reason) {
+<span class="fc" id="L69">        String failoverGatewayName = gatewayFactory.getFailoverGateway(primaryGatewayName);</span>
+<span class="fc" id="L70">        log.warn(&quot;Failover triggered: paymentId={} {} -&gt; {} reason={}&quot;,</span>
+<span class="fc" id="L71">                request.getPaymentId(), primaryGatewayName, failoverGatewayName, reason);</span>
+
+<span class="fc" id="L73">        boolean success = false;</span>
+<span class="fc" id="L74">        GatewayExecutionResult executionResult = null;</span>
+<span class="fc" id="L75">        String failureReason = reason;</span>
+
+        try {
+<span class="fc" id="L78">            PaymentGateway failoverGateway = gatewayFactory.getGateway(failoverGatewayName);</span>
+<span class="fc" id="L79">            executionResult = gatewayExecutionService.execute(failoverGateway, request);</span>
+<span class="fc" id="L80">            success = true;</span>
+
+<span class="fc" id="L82">            log.info(&quot;Failover succeeded: paymentId={} primary={} processingGateway={} attempts={}&quot;,</span>
+<span class="fc" id="L83">                    request.getPaymentId(), primaryGatewayName, failoverGatewayName,</span>
+<span class="fc" id="L84">                    executionResult.getAttemptsUsed());</span>
+
+<span class="fc" id="L86">            return FailoverExecutionResult.builder()</span>
+<span class="fc" id="L87">                    .response(executionResult.getResponse())</span>
+<span class="fc" id="L88">                    .primaryGateway(primaryGatewayName)</span>
+<span class="fc" id="L89">                    .processingGateway(failoverGatewayName)</span>
+<span class="fc" id="L90">                    .failedOver(true)</span>
+<span class="fc" id="L91">                    .build();</span>
+
+<span class="fc" id="L93">        } catch (TemporaryGatewayException ex) {</span>
+<span class="fc" id="L94">            failureReason = ex.getMessage();</span>
+<span class="fc" id="L95">            log.error(&quot;Failover gateway retries exhausted: paymentId={} primary={} failover={}&quot;,</span>
+<span class="fc" id="L96">                    request.getPaymentId(), primaryGatewayName, failoverGatewayName, ex);</span>
+<span class="fc" id="L97">            throw new PaymentProcessingException(</span>
+                    &quot;Payment failed on primary and failover gateways after all retries&quot;, ex);
+
+<span class="nc" id="L100">        } catch (GatewayBusinessException ex) {</span>
+<span class="nc" id="L101">            failureReason = ex.getMessage();</span>
+<span class="nc" id="L102">            log.error(&quot;Business failure on failover gateway: paymentId={} gateway={} reason={}&quot;,</span>
+<span class="nc" id="L103">                    request.getPaymentId(), failoverGatewayName, ex.getMessage());</span>
+<span class="nc" id="L104">            throw ex;</span>
+
+        } finally {
+<span class="fc" id="L107">            persistFailoverAttempt(request.getPaymentId(), primaryGatewayName,</span>
+                    failoverGatewayName, failureReason, success);
+        }
+    }
+
+    private void persistFailoverAttempt(String paymentId,
+                                        String primaryGateway,
+                                        String failoverGateway,
+                                        String reason,
+                                        boolean success) {
+<span class="fc" id="L117">        FailoverAttempt attempt = FailoverAttempt.builder()</span>
+<span class="fc" id="L118">                .paymentId(paymentId)</span>
+<span class="fc" id="L119">                .primaryGateway(primaryGateway)</span>
+<span class="fc" id="L120">                .failoverGateway(failoverGateway)</span>
+<span class="fc" id="L121">                .reason(reason)</span>
+<span class="fc" id="L122">                .success(success)</span>
+<span class="fc" id="L123">                .build();</span>
+<span class="fc" id="L124">        failoverAttemptRepository.save(attempt);</span>
+<span class="fc" id="L125">        log.info(&quot;Failover attempt persisted: paymentId={} primary={} failover={} success={}&quot;,</span>
+<span class="fc" id="L126">                paymentId, primaryGateway, failoverGateway, success);</span>
+<span class="fc" id="L127">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.12.202403310830</span></div></body></html>

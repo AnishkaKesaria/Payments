@@ -1,0 +1,456 @@
+================================================================================
+PAYMENT ORCHESTRATION LAYER — DOCUMENTATION OF UNDERSTANDING
+================================================================================
+
+Project:     Payment Orchestration Layer
+Version:     1.0.0
+Stack:        Java 17, Spring Boot 3.2, Maven, Spring Data JPA, Lombok
+Prepared:    May 2026
+Purpose:     Standalone document describing architectural understanding,
+              business logic, design decisions, and test strategy.
+
+================================================================================
+1. PROJECT OVERVIEW
+================================================================================
+
+The Payment Orchestration Layer is a Spring Boot microservice that sits between
+client applications and external payment gateways. Its responsibility is not to
+implement payment processing itself, but to orchestrate the full payment lifecycle:
+
+  - Accept payment requests via REST API
+  - Enforce idempotency to prevent duplicate charges
+  - Route payments to the correct gateway based on payment method
+  - Retry transient gateway failures with exponential backoff
+  - Fail over to an alternate gateway when the primary is unavailable
+  - Persist payment state and audit history
+  - Return consistent, queryable payment results
+
+The service is designed to run standalone with zero external dependencies in
+development (H2 database + in-memory idempotency). Production deployments can
+switch to PostgreSQL and Redis via the "prod" Spring profile.
+
+================================================================================
+2. HIGH-LEVEL ARCHITECTURE
+================================================================================
+
+Request flow (create payment):
+
+  Client
+    -> PaymentController          (HTTP layer, validation, status codes)
+    -> PaymentService             (thin facade)
+    -> PaymentOrchestratorService (core orchestration engine)
+         -> IdempotencyService    (check BEFORE any processing)
+         -> RoutingEngine          (select primary gateway)
+         -> FailoverService        (primary + failover execution)
+              -> GatewayExecutionService (retry loop)
+                   -> PaymentGatewayFactory -> GatewayA / GatewayB
+         -> PaymentPersistenceService (DB writes)
+         -> PaymentStatusTracker   (status history audit)
+         -> IdempotencyService     (store response, release lock)
+
+Supporting infrastructure:
+  - IdempotencyStore (InMemory default, Redis optional)
+  - JPA repositories (payments, status history, failover attempts)
+  - GlobalExceptionHandler (maps exceptions to HTTP responses)
+
+Design principle: the controller is intentionally thin. All business logic lives
+in the service layer. Gateway connectors are pluggable adapters. Routing rules,
+retry settings, and failover mappings are externalized to application.yml.
+
+================================================================================
+3. CORE COMPONENTS
+================================================================================
+
+3.1 Controller Layer
+--------------------
+PaymentController exposes two endpoints:
+  POST /payments          — create a payment
+  GET  /payments/{id}     — fetch payment details
+
+HTTP semantics:
+  201 Created       — payment succeeded (status SUCCESS)
+  422 Unprocessable — payment failed (status FAILED, e.g. gateway decline)
+  400 Bad Request   — validation error or unsupported payment method
+  404 Not Found     — payment ID does not exist
+  409 Conflict      — idempotency conflict (concurrent duplicate timed out)
+
+3.2 Orchestration Engine (PaymentOrchestratorService)
+-----------------------------------------------------
+This is the heart of the system. For every create-payment request:
+
+  Step 1: Idempotency check (always first, before DB or gateway calls)
+  Step 2: If cache hit or concurrent request completed -> return cached response
+  Step 3: If lock acquired -> process new payment:
+          a. Check DB for existing payment by idempotency key (defense in depth)
+          b. Generate paymentId, persist payment as INITIATED
+          c. Transition to PROCESSING
+          d. Route to primary gateway via RoutingEngine
+          e. Execute via FailoverService (retry + failover)
+          f. On success: mark SUCCESS, store idempotency response
+          g. On business failure: mark FAILED, store response, throw 422
+          h. On technical exhaustion: mark FAILED, store response, throw 422
+  Step 4: On unexpected runtime error, release processing lock and rethrow
+
+Status lifecycle: INITIATED -> PROCESSING -> SUCCESS | FAILED
+
+3.3 Routing Engine
+------------------
+Uses Strategy pattern via PaymentRoutingStrategy interface.
+Default implementation: ConfigurableRoutingStrategy reads rules from YAML.
+
+Current routing rules:
+  CARD -> GatewayA
+  UPI  -> GatewayB
+
+NET_BANKING exists in the PaymentMethod enum but has no routing rule configured.
+Requests with unsupported methods throw InvalidPaymentMethodException (400).
+
+Adding a new payment method requires only a YAML rule change (no code change).
+
+3.4 Gateway Layer
+-----------------
+PaymentGateway interface defines the contract for all gateway connectors.
+
+Implementations:
+  GatewayAConnector — simulated CARD gateway (Adapter pattern)
+  GatewayBConnector — simulated UPI gateway (Adapter pattern)
+
+Both extend AbstractSimulatedGatewayConnector (Template Method pattern):
+  - Shared simulation logic (random success/failure based on success-rate)
+  - Subclasses only provide gateway name and message strings
+
+PaymentGatewayFactory (Factory pattern):
+  - Auto-discovers all PaymentGateway Spring beans at startup
+  - Indexes them by getName()
+  - Resolves failover targets from configuration
+
+In test profile (@Profile("test")):
+  Real connectors are disabled (@Profile("!test"))
+  IntegrationTestGatewayConfig provides mock PaymentGateway beans
+
+3.5 Retry (GatewayExecutionService)
+-----------------------------------
+Custom retry loop (not Spring Retry annotation-based):
+
+  Max attempts:     3 (configurable)
+  Backoff:          exponential — 100ms, 200ms, 400ms (1ms in test profile)
+  Retries on:       TemporaryGatewayException only (timeouts, network errors)
+  No retry on:      GatewayBusinessException (declined card, insufficient funds)
+
+After 3 technical failures, throws TemporaryGatewayException -> triggers failover.
+
+3.6 Failover (FailoverService)
+------------------------------
+Failover is triggered ONLY when primary gateway exhausts all retries due to
+technical failures. Business failures never trigger failover.
+
+Flow:
+  1. Execute on primary gateway with retry (GatewayExecutionService)
+  2. If TemporaryGatewayException after retries -> look up alternate in config
+  3. Execute on failover gateway with its own retry cycle
+  4. Persist failover attempt record to failover_attempts table
+  5. Return FailoverExecutionResult with primaryGateway, processingGateway,
+     and failedOver flag
+
+Configured alternates:
+  GatewayA -> GatewayB
+  GatewayB -> GatewayA
+
+If both primary and failover exhaust retries, payment is marked FAILED.
+
+3.7 Idempotency (IdempotencyService + IdempotencyStore)
+-------------------------------------------------------
+Purpose: prevent duplicate charges when clients retry the same request.
+
+Idempotency key is required on every POST /payments request.
+
+Check-before-processing flow:
+  1. Lookup cached response by idempotency key
+     -> If found: return immediately (CACHE_HIT)
+  2. Try to acquire processing lock atomically (putIfAbsent / Redis SET NX)
+     -> If acquired: double-check cache, then proceed (LOCK_ACQUIRED)
+  3. If lock held by another in-flight request:
+     -> Poll every 100ms, up to 20 attempts (2 seconds total)
+     -> If response appears: return it (CONCURRENT_COMPLETED)
+     -> If timeout: throw IdempotencyConflictException (409)
+
+After processing completes (success or failure), response is stored with TTL:
+  - In-memory: ConcurrentHashMap (no TTL enforcement in default store)
+  - Redis: 24-hour TTL on response keys, 5-minute TTL on lock keys
+
+Lock is released when response is stored or on processing failure.
+
+Defense in depth: even if idempotency store misses, DB lookup by idempotency
+key in payments table catches duplicates.
+
+3.8 Persistence
+---------------
+Database tables (schema.sql):
+  payments              — main payment record
+  payment_status_history — audit trail of status transitions
+  failover_attempts     — record of failover events
+
+Payment entity tracks: paymentId, idempotencyKey, amount, currency,
+paymentMethod, status, gatewayUsed, timestamps.
+
+Default: H2 in-memory (jdbc:h2:mem:payments)
+Production: PostgreSQL via application-prod.yml
+
+================================================================================
+4. DESIGN PATTERNS
+================================================================================
+
+Pattern              | Where Used                          | Purpose
+---------------------|-------------------------------------|---------------------------
+Strategy             | PaymentRoutingStrategy              | Pluggable routing rules
+Adapter              | GatewayA/BConnector                 | Wrap external gateways
+Factory              | PaymentGatewayFactory                 | Resolve gateways by name
+Template Method      | AbstractSimulatedGatewayConnector   | Shared gateway simulation
+Facade               | PaymentService, PaymentOrchestrator | Simplify client interaction
+
+Extensibility guide:
+  - New gateway: create @Component implementing PaymentGateway, add routing rule
+  - New routing strategy: implement PaymentRoutingStrategy, register as @Primary
+  - New idempotency store: implement IdempotencyStore, configure via YAML
+
+================================================================================
+5. EXCEPTION HIERARCHY
+================================================================================
+
+PaymentOrchestrationException (base)
+  |
+  +-- PaymentClientException (4xx — client fault)
+  |     +-- PaymentNotFoundException          (404)
+  |     +-- InvalidPaymentMethodException     (400)
+  |     +-- IdempotencyConflictException      (409)
+  |
+  +-- PaymentGatewayException (gateway-level)
+  |     +-- TemporaryGatewayException         (retryable technical failure)
+  |     +-- GatewayBusinessException          (permanent decline, no retry)
+  |
+  +-- PaymentProcessingException (orchestration failure, 422)
+        +-- UnknownGatewayException
+        +-- FailoverNotConfiguredException
+
+GlobalExceptionHandler maps each exception type to appropriate HTTP status
+and ErrorResponse JSON body.
+
+Key distinction:
+  TemporaryGatewayException -> retry, then failover
+  GatewayBusinessException  -> no retry, no failover, mark FAILED
+
+================================================================================
+6. API CONTRACT
+================================================================================
+
+6.1 Create Payment
+------------------
+POST /payments
+Content-Type: application/json
+
+Request:
+{
+  "idempotencyKey": "unique-client-key",   (required)
+  "amount": 1000,                           (required, min 1)
+  "currency": "INR",                        (required)
+  "paymentMethod": "CARD"                   (required: CARD | UPI | NET_BANKING)
+}
+
+Success response (201):
+{
+  "paymentId": "PAY1A2B3C4D",
+  "status": "SUCCESS",
+  "gatewayUsed": "GatewayA"
+}
+
+Failure response (422):
+{
+  "paymentId": "PAY1A2B3C4D",
+  "status": "FAILED",
+  "gatewayUsed": "GatewayA"
+}
+
+6.2 Fetch Payment
+-----------------
+GET /payments/{paymentId}
+
+Success response (200):
+{
+  "paymentId": "PAY1A2B3C4D",
+  "amount": 1000,
+  "status": "SUCCESS"
+}
+
+================================================================================
+7. CONFIGURATION AND PROFILES
+================================================================================
+
+Profile    | Database   | Idempotency | Gateways
+-----------|------------|-------------|------------------
+default    | H2 memory  | In-memory   | Simulated connectors
+test       | H2 (test)  | In-memory   | Mock PaymentGateway beans
+prod       | PostgreSQL | Redis       | Simulated connectors
+
+Key configuration (application.yml):
+
+  payment.routing.rules:
+    CARD: GatewayA
+    UPI: GatewayB
+
+  payment.retry:
+    max-attempts: 3
+    initial-delay-ms: 100
+    multiplier: 2.0
+
+  payment.failover.alternates:
+    GatewayA: GatewayB
+    GatewayB: GatewayA
+
+  payment.idempotency:
+    store: memory | redis
+    ttl-hours: 24
+    processing-lock-ttl-minutes: 5
+    wait-max-attempts: 20
+    wait-interval-ms: 100
+
+  payment.gateway.success-rate: 0.90  (simulation only)
+
+================================================================================
+8. TEST STRATEGY
+================================================================================
+
+Total: 89 automated tests, all passing.
+
+Classification:
+
+  SANITY (3 tests) — PaymentSanityTest
+    Critical happy paths after every build.
+    TC-SAN-001: CARD payment success
+    TC-SAN-002: UPI payment success
+    TC-SAN-003: Idempotency cache hit
+
+  REGRESSION (8 tests) — PaymentRegressionTest
+    Core logic stability after changes.
+    TC-REG-001 to 008: routing, unsupported method, business failure,
+    retry exhaustion, failover, duplicate idempotency key
+
+  INTEGRATION (10 tests) — PaymentApiIntegrationTest
+    Full HTTP -> orchestration -> DB stack via MockMvc.
+    TC-INT-001 to 010: all positive/negative scenarios end-to-end
+
+  UNIT (68 tests) — 11 supporting test classes
+    RoutingEngineTest, GatewayExecutionServiceRetryTest, FailoverServiceTest,
+    IdempotencyServiceTest, InMemoryIdempotencyStoreTest,
+    RedisIdempotencyStoreTest, PaymentOrchestratorServiceTest,
+    PaymentOrchestratorIdempotencyTest, PaymentGatewayFactoryTest,
+    GatewayConnectorTest, PaymentServiceTest
+
+Run commands:
+  mvn clean test                  — all 89 tests
+  mvn test -Dgroups=sanity        — sanity only
+  mvn test -Dgroups=regression    — regression only
+  mvn test -Dgroups=integration   — integration only
+
+Full test catalogue: TEST_CASES.md
+
+================================================================================
+9. KEY DESIGN DECISIONS AND RATIONALE
+================================================================================
+
+9.1 Idempotency Before Processing
+    Idempotency check runs before any DB write or gateway call. This prevents
+    wasted resources and ensures concurrent duplicates never double-charge.
+
+9.2 Technical vs Business Failure Separation
+    Retrying a declined card is pointless and harmful. Only transient errors
+    (timeouts, 503s) are retried and eligible for failover.
+
+9.3 Failover After Retry Exhaustion, Not Immediately
+    Retries handle brief blips. Failover is expensive (different provider,
+    latency). The two-stage approach balances resilience and cost.
+
+9.4 In-Memory Defaults for Zero-Dependency Dev
+    H2 + in-memory idempotency means developers can clone, build, and run
+    without Docker, Redis, or PostgreSQL. Production profile opt-in.
+
+9.5 Configuration-Driven Routing and Failover
+    Adding gateways or changing routing does not require code changes.
+    Rules live in YAML, discovered at startup by factory and strategy beans.
+
+9.6 Simulated Gateways for Demo and Testing
+    AbstractSimulatedGatewayConnector uses configurable success-rate to
+    produce realistic success/failure without real payment provider credentials.
+
+9.7 Thin Controller, Fat Service
+    HTTP concerns (status codes, validation) stay in controller.
+    All orchestration, retry, failover, and idempotency logic in services.
+    Makes unit testing straightforward without MockMvc.
+
+9.8 Status History Audit Trail
+    Every status transition (INITIATED, PROCESSING, SUCCESS, FAILED) is
+    recorded in payment_status_history for observability and debugging.
+
+9.9 Failover Attempt Persistence
+    Each failover event is logged to failover_attempts table with primary
+    gateway, failover gateway, reason, and timestamp for operational analysis.
+
+================================================================================
+10. PACKAGE STRUCTURE
+================================================================================
+
+com.payments.orchestration
+  |
+  +-- PaymentOrchestrationApplication.java   (Spring Boot entry point)
+  +-- controller/                          (REST endpoints)
+  +-- service/                               (orchestration, retry, failover, idempotency)
+  +-- routing/                               (routing engine and strategy)
+  +-- gateway/                               (PaymentGateway interface, factory)
+  +-- adapter/                               (GatewayA/B connectors)
+  +-- idempotency/                           (store interface and implementations)
+  +-- entity/                                (JPA entities)
+  +-- repository/                            (Spring Data JPA repos)
+  +-- dto/                                   (request/response objects)
+  +-- exception/                             (exception hierarchy, global handler)
+  +-- config/                                (properties, OpenAPI, Redis, Jackson)
+
+Test packages:
+  sanity/         — critical path tests
+  regression/     — logic stability tests
+  integration/    — end-to-end API tests
+  support/        — shared test helpers
+
+================================================================================
+11. DOCUMENTATION INDEX
+================================================================================
+
+File                  | Contents
+----------------------|--------------------------------------------------
+README.md             | Quick start, architecture overview, API examples
+DESIGN_PATTERNS.md    | Strategy, Adapter, Factory, Facade, Template Method
+RETRY_FAILOVER.md     | Retry and failover sequence diagrams and flows
+IDEMPOTENCY.md        | Race conditions, TTL, Redis vs in-memory rationale
+TEST_CASES.md         | 21 classified test cases for QA submission
+UNDERSTANDING.txt     | This document — comprehensive understanding summary
+
+================================================================================
+12. SUMMARY
+================================================================================
+
+The Payment Orchestration Layer is a production-oriented Spring Boot service
+that abstracts payment complexity behind a simple REST API. It solves four
+hard problems in payment systems:
+
+  1. Duplicate prevention  — idempotency with lock-based concurrency control
+  2. Provider selection    — configurable routing by payment method
+  3. Resilience            — retry with backoff + automatic gateway failover
+  4. Observability         — status tracking, failover audit, structured logging
+
+The codebase follows SOLID principles with clear separation of concerns,
+pluggable components, and configuration-driven behavior. It runs without
+external dependencies for development and scales to PostgreSQL + Redis for
+production. Test coverage spans sanity, regression, integration, and unit
+levels with 89 passing automated tests.
+
+================================================================================
+END OF DOCUMENT
+================================================================================
